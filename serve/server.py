@@ -2981,6 +2981,7 @@ class Vision:
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
+        self.gpu = bool(cfg.get("gpu"))                 # a CPU encoder's elastic mode only starts and stops the process
         self.elastic_mib = int(cfg.get("elastic_mib") or 2048)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
@@ -4862,7 +4863,7 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or v.alive():
             return
-        if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+        if getattr(v, "gpu", True) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
                 out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
                 self.vision_held = True
@@ -4923,6 +4924,8 @@ class Service:
                 out = self.engine.vram(self._engine_reserve())
                 back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                         f"{out.get('expert_cache_full_mib')} MiB)")
+            elif not self.vision_held and not getattr(v, "gpu", True):
+                back = " (on the CPU: its RAM goes back; the next picture starts it again)"
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
                   flush=True)
@@ -4936,7 +4939,7 @@ class Service:
         if not getattr(v, "elastic", False):
             return
         print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
-              f"without one", flush=True)
+              f"without one" + (" (on the CPU: its RAM goes back)" if not getattr(v, "gpu", True) else ""), flush=True)
 
         def loop():
             while True:
