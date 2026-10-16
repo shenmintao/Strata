@@ -8303,7 +8303,7 @@ def make_handler(svc: Service):
                     # context_length), so a client that sizes its window from /v1/models reads it
                     model = {"id": svc.model, "object": "model", "created": created, "owned_by": "strata",
                              "status": {"value": "loaded"},
-                             "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
+                             "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "context_window": ctx,
                              "limit": {"context": ctx, "output": cap},
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
