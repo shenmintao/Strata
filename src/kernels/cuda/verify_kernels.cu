@@ -16,6 +16,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/kernels/wave32_xor.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -63,7 +64,7 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
     float y = sum / (1.0f + __expf(-sum));
     if ((int) bx < qk_heads) {
         float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        for (int o = 16; o > 0; o >>= 1) sq += wave32_xor(sq, o);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -161,7 +162,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
         if (!EXACT_T && t >= T) break;
         float a = acc[t];
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        for (int o = 16; o > 0; o >>= 1) a += wave32_xor(a, o);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -305,9 +306,9 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 #pragma clang fp contract(off)
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, wave32_xor(amax, o));
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    for (int o = 16; o > 0; o >>= 1) sum += wave32_xor(sum, o);
     const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit (#3948: and its division)
     const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
@@ -395,7 +396,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
         // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += wave32_xor(sq_part, o2);
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
         __syncthreads();
         if (rg == 0) {
@@ -568,7 +569,7 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
         oc = y[(size_t) t * value_dim + head * S + col];
         sq_part = oc * oc;
     }
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += wave32_xor(sq_part, o2);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
     __syncthreads();
     if (rg == 0) {

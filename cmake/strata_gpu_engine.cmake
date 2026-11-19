@@ -100,6 +100,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_ENABLE_HIP AND STRATA_HIP_DPP_TRANSPORT)
+    set_property(SOURCE
+      src/kernels/cuda/fused_gdn.cu
+      src/kernels/cuda/fused_gr.cu
+      src/kernels/cuda/iq_kernels.cu
+      src/kernels/cuda/native_bf16.cu
+      src/kernels/cuda/native_gdn.cu
+      src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/verify_kernels.cu
+      APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HIP_DPP_TRANSPORT=1)
+    if(STRATA_BUILD_TESTS)
+      set_source_files_properties(src/kernels/wave32_xor_parity.cu PROPERTIES LANGUAGE HIP)
+      add_executable(wave32_xor_parity src/kernels/wave32_xor_parity.cu)
+      target_include_directories(wave32_xor_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+      target_compile_definitions(wave32_xor_parity PRIVATE STRATA_HIP_DPP_TRANSPORT=1)
+      target_link_libraries(wave32_xor_parity PRIVATE strata_hip_runtime)
+      add_test(NAME wave32_xor_parity COMMAND wave32_xor_parity)
+      set_tests_properties(wave32_xor_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    endif()
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)

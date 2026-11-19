@@ -6,6 +6,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/kernels/wave32_xor.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -42,7 +43,7 @@ namespace {
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += wave32_xor(value, offset);
     return value;
 }
 

@@ -26,6 +26,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
+#include "strata/kernels/wave32_xor.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -41,7 +42,7 @@ static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "native_gdn i
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffff, value, offset, 32);
+        value += wave32_xor(value, offset);
     return value;
 }
 

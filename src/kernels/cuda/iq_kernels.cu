@@ -18,6 +18,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/kernels/wave32_xor.hpp"
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -864,7 +865,7 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;    
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += wave32_xor(v, o);
     return v;
 }
 
@@ -2827,8 +2828,8 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, wave32_xor(amax, o));
+        sum += wave32_xor(sum, o);
     }
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
@@ -3851,8 +3852,8 @@ __global__ void s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const flo
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, wave32_xor(amax, o));
+        sum += wave32_xor(sum, o);
     }
     const float d = q8_1_finite(amax / 127.0f);   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
