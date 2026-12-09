@@ -15015,12 +15015,11 @@ int main(int argc, char** argv) {
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
-        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
-        // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
-        auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            if (!spill.enabled() || !img.stage_images.empty()) return false;
-            const int64_t tokens = (int64_t) img.live.ids.size();
-            const uint64_t bytes = (uint64_t) img.bytes();
+        // A direct SSD write or restore holds its image in RAM only during the transfer.
+        const uint64_t spill_ram_floor = ((uint64_t) o.conversation_cache_min_free_mib << 20) / 2;
+        // Check the SSD tier before capturing a disk-only image. Fingerprint the model here on the serve thread.
+        auto spill_ready = [&](int64_t tokens, uint64_t bytes, const char* why) -> bool {
+            if (!spill.enabled() || bytes >= spill.budget().cap) return false;
             {
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 if (!spill_cost.worth(tokens, bytes)) {
@@ -15077,7 +15076,8 @@ int main(int argc, char** argv) {
         };
         // writes it now, on this thread (the RAM floor after a capture needs the memory back at once)
         auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            return spill_ready(img, why) && spill_write(img, why) != 0;
+            return img.stage_images.empty() && spill_ready((int64_t) img.live.ids.size(), img.bytes(), why) &&
+                   spill_write(img, why) != 0;
         };
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
         // for the disk.  It stays in RAM (and the physical-RAM gate sees it) until this thread takes it back from the writer:
@@ -15088,7 +15088,8 @@ int main(int argc, char** argv) {
             spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background"); },
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
-                if (spill_ready(v, "evicted from RAM")) spill_writer->push(std::move(v));
+                if (v.stage_images.empty() && spill_ready((int64_t) v.live.ids.size(), v.bytes(), "evicted from RAM"))
+                    spill_writer->push(std::move(v));
             });
         }
         // the writer's written images, freed here (they are on the SSD tier); the bytes freed
@@ -15311,14 +15312,15 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
-            if (!conversations.make_room(estimate, held)) {
+            const bool disk_only = !conversations.make_room(estimate, held);
+            if (disk_only && (n_st != 0 || !spill_ready((int64_t) src.ids.size(), estimate, "over the RAM cache budget"))) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
             }
             const auto t0 = Clock::now();
             try {
-                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                const uint64_t floor = disk_only ? spill_ram_floor : ((uint64_t) o.conversation_cache_min_free_mib << 20);
                 const size_t retained = reuse.bytes() + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
@@ -15379,7 +15381,7 @@ int main(int argc, char** argv) {
                 }
                 if (!fits) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
-                                 additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
+                                 additional >> 20, (long long) (floor >> 20), ram_note(mem).c_str(),
                                  evicted, conversations.size(),
                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
                                  cannot_help_note.c_str());
@@ -15388,7 +15390,7 @@ int main(int argc, char** argv) {
                 if (evicted)
                     std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
-                                 (long long) o.conversation_cache_min_free_mib);
+                                 (long long) (floor >> 20));
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
                 // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
@@ -15442,9 +15444,14 @@ int main(int argc, char** argv) {
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c)
-                    if (spill_put(image, "the RAM floor after the capture")) return true;
+                    if (!disk_only && spill_put(image, "the RAM floor after the capture")) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
-                                 (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
+                                 (long long) (floor >> 20), ram_note(mem_after).c_str());
+                    return true;
+                }
+                if (disk_only) {
+                    // Write synchronously so this temporary image releases its RAM before the next request.
+                    (void) spill_write(image, "over the RAM cache budget");
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
@@ -21010,14 +21017,13 @@ int main(int argc, char** argv) {
                     std::string why;
                     try {
                         strata::core::SessionReadLimits limits;
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
+                        limits.admit = [spill_ram_floor](uint64_t need, std::string& w) {
                             const auto mem = strata::core::sample_host_memory();
                             if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                                                                        need, spill_ram_floor)) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                                std::to_string(spill_ram_floor >> 20) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
