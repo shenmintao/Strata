@@ -1,0 +1,493 @@
+Strata on fnOS / RX 9060 XT 16 GB
+Project directory: /vol1/1000/docker/Strata
+LAN base URL: http://192.168.10.50:8081/v1
+Model name: qwen3.8-flash-next-iq3_s (served model is IQ2_XS since 2026-10-15; name kept for client compatibility) (aliases: qwen3.8-flash-next, strata)
+The API key is STRATA_API_KEY in .env (private, mode 600). Do not include .env in Git or support logs.
+
+Start / stop / status (only this project):
+  cd /vol1/1000/docker/Strata
+  bash start.sh
+  docker compose stop --timeout 60 strata
+  docker compose ps
+  docker compose logs --tail 100 strata
+  tail -n 80 logs/engine.log
+
+Startup loads about 40 GiB of expert weights into host memory and takes a few minutes.
+start.sh resolves the AMD render node from PCI 0000:03:00.0; the Intel display node is not passed through.
+The host retains its amdgpu kernel driver. ROCm 7.2.3 userspace stays inside the image.
+
+Model configuration:
+  config/strata.json is the running configuration; config/strata-final-selected.json is its saved selected copy.
+  Full IQ3_S, original MTP, CAR off, prefill block 8192, INT8 KV.
+  Context capacity is 65536 tokens. This deployment has not been validated at 1M context.
+  Expert cache placement can change CPU/GPU rounding; byte-exact answers across runs are not promised.
+  Performance measurements and exact runtime provenance are in state/deployment-summary.json.
+
+Image / source:
+  image/strata-nas-gfx1200.tar and .tar.sha256: selected image archive.
+  image/source-offline.tar: source plus pinned offline wheels and llama.cpp dependency.
+  source/: source build context. Model data in data/ is mounted read-only.
+  Build with docker compose build; this does not change the running container until start.sh is used.
+  Models and image archives remain on /vol1; the Windows source files remain intact.
+
+Import the selected image on this same GPU architecture:
+  cd /vol1/1000/docker/Strata
+  sha256sum -c image/strata-nas-gfx1200.tar.sha256
+  docker load -i image/strata-nas-gfx1200.tar
+  bash start.sh
+
+Rollback to the validated 46 GiB resident configuration (before the final serving optimizations):
+  cd /vol1/1000/docker/Strata
+  docker compose stop --timeout 60 strata
+  cp compose-46g.yaml compose.yaml
+  cp config/strata-resident-workers6.json config/strata.json
+  docker image tag strata-nas:gfx1200-resident-v1 strata-nas:gfx1200
+  bash start.sh
+The resident-v1 and original baseline image archives are also retained under image/.
+To restore the selected configuration afterwards, use the saved compose-selected.yaml and
+config/strata-final-selected.json, retag strata-nas:gfx1200-optimized-v2 as strata-nas:gfx1200, and start.sh.
+
+Firmware recovery:
+  /root/nas-amdgpu-recovery-20261014T125222Z contains the old override and initrd backups.
+  The old amdgpu-dkms-firmware override must stay outside /lib/firmware/updates/amdgpu.
+  Seven native firmware packages were reinstalled and verified. Existing firmware-realtek and
+  firmware-linux-trim were preserved and verified because reinstalling Realtek hit a vendor file overlap.
+  AMD compute works. Physical display currently uses the Intel iGPU selected in BIOS.
+
+PLE table on a small-record ZFS dataset (2026-10-15):
+  /vol1 is ZFS with recordsize=1M; every 4 KiB PLE row read pulled a whole 1 MiB record (256x read amplification,
+  about 26 MB/s useful at 6.8 GB/s device reads). The PLE shard (IQ3_S-00002, sha256 316b46f3...) is copied to the
+  dataset trim_c4c2cf9d-b58f-49f4-84e8-d9be59d2ea62/strata-ple16k (recordsize=16K, compression=off,
+  primarycache=metadata, mounted at ./ple16k) and compose.yaml bind-mounts it over the original path.
+  ARC (zfs_arc_max 4 GiB) is unchanged; this dataset file data never enters ARC.
+  Diverse-text 4K prefill 470 -> 720 token/s; synthetic 4K/32K and decode unchanged. Evidence: state/perf-v27b/.
+  Rollback: docker compose stop --timeout 60 strata; cp compose-pre-ple16k.yaml compose.yaml; bash start.sh
+  Remove the dataset afterwards only if wanted: zfs destroy trim_c4c2cf9d-b58f-49f4-84e8-d9be59d2ea62/strata-ple16k
+
+IQ2_XS + route tail skip (2026-10-15, selected after the answer-quality evaluation in state/perf-v28 and state/perf-v30):
+  Image strata-nas:gfx1200 = strata-nas:gfx1200-tailskip-v1 (source 95f85dbb: the deployed engine 36c2ae3 plus
+  upstream 65268d99 STRATA_ROUTE_TAIL_SKIP, opt-in), engine sha256 dc2bd40f...
+  config/strata.json = config/strata-iq2xs-tailskip.json: --pack /data/packs/iq2_xs, IQ2_XS shards,
+  STRATA_ROUTE_TAIL_SKIP=7, STRATA_HIP_MTP_INDEXED_HEAD=0 (that head kernel needs the IQ3_S Q6_K output head).
+  The IQ2_XS PLE shard is the same file as IQ3_S's (hard link); compose mounts the 16K-record copy over both paths.
+  Measured: short answers ~70-77 token/s, long Chinese answers ~46-56, 4K decode 51-56, diverse 4K prefill ~845;
+  arithmetic / GSM8K / HumanEval answers not worse than IQ3_S. Publisher benchmarks: IQ2_XS task avg 89.2 vs IQ3_S 93.3.
+  Pinned expert RAM 26 GiB instead of 40 GiB.
+  Rollback to IQ3_S (no tail skip):
+    docker compose stop --timeout 60 strata
+    cp config/strata-iq3s-selected-20261015.json config/strata.json
+    cp compose-pre-iq2xs.yaml compose.yaml
+    docker image tag strata-nas:gfx1200-iq3s-rollback strata-nas:gfx1200
+    bash start.sh
+
+Two concurrent conversations + 256K context (2026-10-16):
+  Image strata-nas:gfx1200 = strata-nas:gfx1200-tailskip-v2 (d687887e: tailskip-v1 + upstream 569c0945, the --batch-mtp
+  draft-head type fix). config/strata.json: --kv q4_0 --max-context 262144 --batch 2 --batch-mtp; compose mem_limit 52g.
+  Measured (state/perf-v33/q_q4_256k_b2): one user 44-48 token/s long answers, two users at once 16-27 s for two
+  ~500-token answers, long-document test 6/6 at 100K tokens; expert cache 6693 slots.
+  Rollback to one conversation, 64K, int8 KV:
+    docker compose stop --timeout 60 strata
+    cp config/strata-before-batch2-20261016.json config/strata.json
+    cp compose-before-batch2-20261016.yaml compose.yaml
+    docker image tag strata-nas:gfx1200-tailskip-v1-rollback strata-nas:gfx1200
+    bash start.sh
+
+== 2026-10-16 afternoon: production engine switched to upstream 0.1.44.1 ==
+Image: strata-nas:gfx1200 = strata-nas:gfx1200-sync01441-v1 (branch amd/nas-sync-01441 bf30c4ac =
+upstream 296b59d2 + deploy/nas container files + opt-in CGROUP_FILE_LRU).  .env SOURCE_REVISION=bf30c4ac.
+Config: unchanged batch2 / q4_0 KV / 256K, plus env STRATA_MTP_SIDE_STREAM=1 (REQUIRED on this card).
+
+Why the env: upstream ac52c2c7 (#1240) stopped creating the MTP drafter's unused side stream on HIP.  On gfx1200
+that stream's existence (together with the high-priority draft stream, default on gfx12 since 1d21b9cd) keeps the
+prompt path's expert copies from queueing: 4K prompt 650 -> 875 tok/s.  Without STRATA_MTP_SIDE_STREAM=1 upstream
+reads prompts ~25% slower.  Found by bisect (bisect/state-upstream-prio.json, bisect/side.json).
+Upstream issue draft: Strata-nas-docker-20261014/upstream-issue-gfx1200-side-stream.md (local PC).
+
+v35 (state/perf-v35), same config, upstream+side vs previous local engine:
+  4K prefill 853-859 vs 832-839; diverse 4K 829-834 vs 810-820; decode similar (45-55)
+  xiaoai alone 0.6-2.4 s both; xiaoai while another user generates 2.2-3.0 s both
+  two concurrent long answers 17-18 s (54-56 tok/s total) vs 16-21 s
+  100K long document 6/6 (100K prompt read at 922 tok/s); bench4k checks pass.
+Note: the new engine warns "only 158-384 MiB VRAM free at request start (#2065)" on long prompts.  The old engine
+had the same 384 MiB free (it just did not warn); no slow decode seen.  If decode ever collapses to a few tok/s,
+add "--vram-reserve-mib", "640" to config args.
+
+Rollback (to the local engine tailskip-v2):
+  cd /vol1/1000/docker/Strata && docker compose stop strata
+  cp config/strata-before-upstream-20261016-switch.json config/strata.json
+  cp .env-before-upstream-20261016-switch .env
+  docker tag strata-nas:gfx1200-tailskip-v2-rollback strata-nas:gfx1200
+  bash start.sh
+
+== 2026-10-16 evening: STRATA_POOL_SPIN_US=0 ==
+The CPU expert pool's workers sleep at once instead of spinning 20 ms: March7 TTS (CPU) shares the physical cores and
+synthesised ~15% faster while Strata generates (v37, state/perf-v37); decode and 4K prefill unchanged within noise.
+March7 container cpuset moved to 1,3,5,7,9,11 (open-xiaoai/docker-compose.yml).  Rollback: restore
+config/strata-before-spin0-20261016.json and restart.
+
+== 2026-10-16 21:xx: served model name ==
+model_name qwen3.8-flash-next-iq2_xs (was the stale qwen3.8-flash-next-iq3_s); aliases qwen3.8-flash-next, strata.
+open-xiaoai local_agent.model = strata.  Backup: config/strata-before-rename-20261016.json.
+
+== 2026-10-16 night: 512K context per slot ==
+--max-context 524288 (two batch slots, q4_0 KV), --conversation-cache-mib 2048 (was 3072, to leave host RAM).
+v39 (state/perf-v39): checks pass, 4K prefill 810-834, decode 44-51, Xiaoai alone 0.7-2.9 s / beside a long answer
+~2.8 s; expert cache 5701 slots (was 6693), pinned KV 3.38 GiB.  Host RAM is tighter (watch `free -m`).
+Rollback: restore config/strata-before-512k-20261016.json and `docker compose up -d --force-recreate strata`.
+
+== 2026-10-16 night: ZFS ARC 4 GiB -> 2 GiB ==
+fnOS applies /usr/trim/etc/zfs_arc_max at boot (triminit); set to 2147483648 there and live in
+/sys/module/zfs/parameters/zfs_arc_max.  Old file: config/zfs_arc_max.before-20261016 (4294967296).
+
+== 2026-10-16 night: /v1/models reports the context length for more clients ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-sync01441-v2 (v1 + serve/server.py with context_length / max_model_len /
+max_context_length / context_window; sync repo commit on amd/nas-sync-01441).  Rollback: retag
+strata-nas:gfx1200-before-models-v2 as strata-nas:gfx1200 and recreate strata.
+
+
+== 2026-10-16 night: /v1/models reports the context length for more clients ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-sync01441-v2 (v1 + serve/server.py: context_length / max_model_len /
+max_context_length / context_window; sync repo commit 6debd43a).  Rollback: retag strata-nas:gfx1200-before-models-v2.
+
+== 2026-10-16 night: Xiaoai web_search uses the Zhihu open platform ==
+global_search (realtime index when the model asks for fresh results) beside SearXNG; DeepSeek search only as a
+fallback.  Key in open-xiaoai/config/config.json "zhihu" (mode 600); 5000 calls/day free.  Backup of the previous
+code: open-xiaoai/backups/zhihu-search-20261016.
+
+== 2026-10-16 night: image input (vision) ==
+strata-vision (llama.cpp mtmd, CPU build, 14 threads) in image strata-nas:gfx1200 = strata-nas:gfx1200-sync01441-v3;
+mmproj data/models/vision/mmproj-Qwen3.8-Flash-Next-BF16.gguf (sha256 b1a82259..., from hf-mirror.com).
+v41 (state/perf-v41): 4/4 test pictures correct; first token 7.5-12.7 s per new picture (encode 2.3-9.6 s), text speed
+unchanged; ~1.2 GB more RAM.  The GPU encoder (built: strata-vision-test:1 /opt/vision-hip) costs 44% of the expert
+cache; the Intel iGPU (Vulkan, /opt/vision-vk) is no faster than the CPU.
+Rollback: restore config/strata-before-vision-20261016.json, retag strata-nas:gfx1200-before-vision, recreate strata.
+
+== 2026-10-17: /v1/models lists the thinking levels ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-sync01441-v4 (v3 + serve/server.py, sync commits cc2536fc + revert
+730eeb1d): each model entry has reasoning, supported_reasoning_efforts [low, medium, xhigh], default_reasoning_effort,
+supported_reasoning_levels / default_reasoning_level, supported_parameters, capabilities.  Requests choose a level with
+reasoning_effort (none = thinking off, high = xhigh).  Rollback: retag strata-nas:gfx1200-before-effort (= v3).
+
+== 2026-10-17: engine v5 - conversation disk tier, elastic image encoder, 1 GiB RAM conversation cache ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-sync01441-v5 (sync repo 14af094f: v4 + the disk tier + the CPU encoder's
+elastic mode; strata-vision copied in from strata-vision-test:1).  .env SOURCE_REVISION=14af094f.
+Config: --conversation-cache-mib 1024; --conversation-disk-dir /state/conversation-disk (= state/conversation-disk),
+--conversation-disk-gib 50, --conversation-disk-min-tokens 16384; vision "elastic": true, "elastic_idle_s": 300
+(the CPU encoder starts with the first picture, ~1 s, and exits after 5 min without one).
+v42 (state/perf-v42): a 60K-token document comes back from disk in 0.8 s (RAM evicted) and 4.2 s after an engine
+restart, instead of an 83-94 s read; 742 MiB written in ~0.45 s.  Only conversations >= 16K tokens are written, an
+identical one never twice, an older turn is replaced; the folder is kept under 50 GiB.  Q8_0 mmproj tried
+(data/models/vision/...Q8_0.gguf): 10% slower on this CPU, not used.
+Rollback: restore config/strata-before-v5-20261017.json, retag strata-nas:gfx1200-before-v5, recreate strata.
+
+== 2026-10-17 evening: upstream 0.1.45 ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-0145 (branch amd/nas-sync-0145 3680b89d = upstream v0.1.45 477ac13c +
+deploy files, memory patch, /v1/models context + reasoning levels, elastic CPU image encoder, conversation disk tier;
+the disk tier merged with 0.1.45's conversation borrowing).  Config unchanged; STRATA_MTP_SIDE_STREAM=1 still needed
+(upstream defaults it on gfx103x only).  STRATA_HIP_WMMA needs int8 KV: not used (q4_0 for 512K).
+v43 (state/perf-v43), same config, 0.1.45 vs previous: checks pass; 4K 832-838 vs 829-834; diverse 814-821 vs
+800-811; 100K document 946 vs 885 tok/s, 6/6 both; Xiaoai alone 0.4-2.4 s both, beside a long answer 2.3-2.7 vs
+2.3-3.0 s; pictures 4/4 both; disk tier works on both.
+Rollback: retag strata-nas:gfx1200-before-0145 as strata-nas:gfx1200, SOURCE_REVISION=14af094f in .env, recreate.
+
+== 2026-10-18 01:40: --vram-reserve-mib 512 -> 896 ==
+A ~100K-token conversation ended in "verify: timed out at layer 3" (the engine restarted itself) with 152 MiB of VRAM
+free (the engine's #2065 warning).  896 is the engine's own suggestion.  If it recurs, try STRATA_DF_QB_Q4=0 (0.1.45's
+q4_0 verify window back to the old path).  Rollback: config/strata-before-reserve-20261018.json.
+
+== 2026-10-18: STRATA_PF_FUSED=1 (fused int8 prompt experts for the IQ2_XS pack) ==
+v45/v46: expert compute per chunk 1.70 -> 1.02 s, but waiting for expert copies 0.38 -> 1.04 s (PCIe 4.0 x8 is the
+limit); 100K document 890 -> 947 tok/s (6/6 both), 4K ~+2%, decode and Xiaoai unchanged, checks pass.
+Rollback: config/strata-before-pffused-20261018.json.
+
+== 20261019: upstream 0.2.0-beta (engine 0.1.45.3) + local commits + the Q4_0-KV WMMA prompt attention ==
+Branch amd/nas-sync-020 (C:/Users/shenm/Strata-sync-01441), HEAD 3277dc03: upstream 4caf857c + the deploy commit,
+/v1/models fields x2, elastic CPU image encoder, conversation disk tier x2, requirements-build.txt in Dockerfile.hip,
+and 3277dc03 "hip: the Q4_0-KV prompt attention on RDNA4 matrix cores (STRATA_HIP_WMMA_Q4=1)".
+The memory patch (STRATA_CGROUP_FILE_LRU) is dropped: 0.2.0 counts the container's clean file cache itself.
+Image strata-nas:gfx1200 = strata-nas:gfx1200-020q4r (clean build of 3277dc03 + strata-vision from strata-vision-test:1).
+config: env STRATA_HIP_WMMA_Q4=1 added (nothing else changed).
+Evidence: state/perf-v47 (0.2.0 vs 0.1.45: equal), state/perf-v48 (q4 WMMA: 4K ~945 vs ~830 tok/s, 100K 1150 vs 948 tok/s,
+long_doc 6/6, checks pass, vision 4/4, decode and concurrency unchanged); parity hip_prompt_attn_wmma q4_0 PASS 7.2-7.9x.
+Rollback: docker tag strata-nas:gfx1200-before-020q4 strata-nas:gfx1200; cp state/env-before-020q4-20261019 .env;
+          cp config/strata-before-020q4-20261019.json config/strata.json; docker compose up -d --no-build --force-recreate strata
+
+== 2026-10-20 night: Q2_0 evaluated, not adopted; 512K context verified ==
+v49 (state/perf-v49, same engine 3277dc03 and config, only the quant differs), Q2_0 vs IQ2_XS:
+  4K prefill 1040 vs 958 tok/s, 100K doc 1248 vs 1163, decode and two-user totals the same, RAM 40.8 vs 45.6 GiB;
+  arith 54/60 vs 60/60 (wrong products/quotients and longer answers), GSM8K 95 vs 96, HumanEval 77/82 both;
+  teacher-forced KL vs IQ3_S (upstream yardstick + Chinese segments, qq/): all 0.295 vs 0.250, zh_docs 0.388 vs 0.258,
+  zh_agent (Xiaoai prompt and tool turns) 0.284 vs 0.198 (PPL 35.7 vs 22.7).  Kept IQ2_XS.
+  Q2_0 files and the test pack data/packs/iq3_s_020 deleted 2026-10-20.
+v50 (state/perf-v50): long_doc_probe at 300K tokens 6/6 (1150 tok/s, 263 s), at 480K 6/6 by the checker, but the count
+  question said 4 refuels instead of 3 (sum 906 right); follow-ups 7-8 s from the prompt cache.  No rope scaling is
+  configured (trained context 262,144); retrieval past it works, so --max-context 524288 stays.
+
+== 2026-10-20: --pool-workers 9 vs 13 (v51, state/perf-v51), not changed ==
+Interleaved w13/w9/w13/w9, production config otherwise.  Medians 13 vs 9: long answers 45.5 vs 44.8 tok/s (16 each),
+solo 45.5 vs 45.2, two users 52.8 vs 52.0, 4K prefill 972 vs 969, Xiaoai the same.  The 0.2.0 startup warning
+(recommends 9) has no measurable effect here; --pool-workers 13 kept.  (The ~21 tok/s bench4k "decode" values are
+short answers that stopped early: the engine log shows 40-49 tok/s for them.)
+
+== 2026-10-20: AMD_HIP.md levers tested (v52, v53; nothing deployed yet) ==
+GEMM bench (hip_gemm_bench, T=8192): hipBLASLt with the shipped gfx1200 table 49-65 TFLOPS (about half the card's FP16
+matrix peak); STRATA_PF_GEMM is gfx11-only and a port was judged not worth it.  Retuned table (tune_hipblaslt, T 4096,
+6144, 8192 buckets + the IQ2_XS expert geometries; 162 rows): state/perf-v53/gfx1200-hipblaslt-100202-t8k.txt, single
+GEMMs 10-37% faster (bf16 2560x12288 14.2 -> 8.9 ms).
+v52 single levers vs base (4K / 100K prompt tok/s): table 975/1194 (+1%), STRATA_PREFILL_RING=384 1173/1269 (+22%/+8%),
+--prefill 16384 no gain, STRATA_SELECT_WMMA=1 963/1238 (+5% at 100K), STRATA_PA_FAST=1 no gain (and 500x the attention
+error in the parity test), STRATA_SH_STREAM=1 hangs (verify: timed out at layer 1).  Ring 96 is the 0.2.0 rule when the
+matrix-core attention is on; for this IQ2_XS fused pack 384 or 1024 is better.
+v53: combo384 (ring 384 + table + SELECT_WMMA) 4K 1197 vs 949, 100K 1364 vs 1176, 1.9K follow-ups at 98K 631-637 vs
+550-567, Xiaoai prompt 389-419 vs 413-466 ms, decode and two users unchanged; arith 60/60, GSM8K 97, HumanEval 78/82
+(IQ2_XS v49: 60, 96, 77).  combo1024 the same speed, arith 57/60.
+
+== 20261020: v53 combo384 deployed (prompt reading) ==
+config env: STRATA_PREFILL_RING=384, STRATA_SELECT_WMMA=1, STRATA_HIPBLASLT_TUNING=/config/gfx1200-hipblaslt-100202-t8k.txt
+(the 162-row retuned table, also in the repo branch amd/nas-sync-020 as tools/hip/gfx1200-hipblaslt-100202-t8k.txt).
+Measured in v53: 4K prompt ~1200 tok/s (was ~950), 100K 1364 (was 1176); decode, answers and Xiaoai unchanged.
+Rollback: cp config/strata-before-ring-20261020.json config/strata.json; docker compose up -d --no-build --force-recreate strata
+
+== 2026-10-20: decode levers (v54, state/perf-v54), nothing changed ==
+Decode profile (STRATA_DECODE_TIMING + STRATA_VERIFY_PROFILE, about 42 ms per window of 2.1 tokens): waits for the CPU
+experts and PCIe 9.1 ms, dense projections about 9, VRAM expert hits 6.1, hyper-connections 5.9, MTP draft 5.4 (host),
+shared expert 3.2, router 2.2, head 1.9.  No single kernel dominates; the misses (CPU experts) are the largest part.
+Speed (medians, base 44.0/44.5 solo, 51-54 two users, 45.8/46.8 long answers):
+  STRATA_ROUTE_PRIOR=0.5: solo 50.0, two users 55.7/58.5, long 47.2, Xiaoai answers about 10% sooner;
+  STRATA_ROUTE_PRIOR=1.0: solo 49.2, long 49.8; STRATA_ROUTE_TAIL_SKIP=6: no gain.
+Quality, teacher-forced KL against exact routing (no skip, no prior; GPU cache auto; v49 set + Chinese; floor 0.000):
+  skip 7 (production) 0.047 (top-1 92.6%), skip 6 0.058, skip 7 + prior 0.5 0.106 (89.0%), + prior 1.0 0.179 (85.4%,
+  perplexity +8%).  Tasks (arith / GSM8K / HumanEval): base 60/97/78, prior 0.5 58/95/79 (one wrong product),
+  prior 1.0 59/95/77, skip 6 59/96/80.  Not adopted: the prior doubles the routing error for +2-13% decode.
+Also checked: control-token strings inside message text are encoded as text (inject_probe.py: 23 plain tokens).
+
+== 20261021: upstream 0.2.1 (engine 0.1.46.1) + local commits, STRATA_HIP_QUEUE_PRIME=0 ==
+Branch amd/nas-sync-021 HEAD 1130de3c = upstream 9ae93f7b + the 9 local commits of amd/nas-sync-020 (clean cherry-picks).
+Image strata-nas:gfx1200 = strata-nas:gfx1200-021.  config env: STRATA_HIP_QUEUE_PRIME=0 added.
+Why: 0.2.1 opens two normal-priority GPU queues at start on gfx12 (the R9700 bimodal-start fix); with this box's
+GPU_MAX_HW_QUEUES=2 and the MTP high-priority + side stream that took the prompt path's queues: 4K prompt 681-753 vs
+1221-1238 tok/s, 100K 994 vs 1380 (v56, three fresh starts).  With the priming off (v57): 4K 1188-1238 (three starts),
+100K 1386, decode / two users / Xiaoai / checks equal to 0.2.0.
+Rollback: docker tag strata-nas:gfx1200-before-021 strata-nas:gfx1200; cp state/env-before-021-20261021 .env;
+          cp config/strata-before-021-20261021.json config/strata.json; docker compose up -d --no-build --force-recreate strata
+
+== 20261021b: image from the public commit, four dead env vars removed ==
+strata-nas:gfx1200 = strata-nas:gfx1200-021p, built from shenmintao/Strata nas/gfx1200-021 @ 690e4f6f (engine source
+identical to 1130de3c; deploy/nas uses a LAN-address placeholder; the image carries /opt/strata/COMMIT).
+config env: removed STRATA_HIP_GU_SWIGLU_FUSED, STRATA_HIP_EXPERT_DOWN_LOCAL, STRATA_HIP_MTP_INDEXED_HEAD,
+STRATA_CGROUP_FILE_LRU (read by none of the current engine's code).  Strata-AMD (private) archived on GitHub.
+Rollback: docker tag strata-nas:gfx1200-before-021p strata-nas:gfx1200; cp state/env-before-021p-20261021b .env;
+          cp config/strata-before-021p-20261021b.json config/strata.json; docker compose up -d --no-build --force-recreate strata
+
+== 2026-10-21: upstream submissions ==
+Public fork github.com/shenmintao/Strata: branches nas/gfx1200-021 (production source, 690e4f6f),
+bench/rx9060xt-iq2xs-standard-v1, hip/q4-wmma-prompt-attn.  Niko1221/Strata #3480 (issue: gfx1200 prompt-path settings),
+#3481 (benchmark PR: strata bench run standard-v1, complete, 4K 1219.5 / 16K 1507.8 tok/s, sanity 12/12),
+#3482 (draft PR: opt-in STRATA_HIP_WMMA_Q4).  Bench runs in state/bench021, bench021p, bench021q; the bench session files
+were removed from state/conversation-disk after the runs.  Strata-AMD (private) archived.
+
+== 20261021c: upstream 0.2.2 (engine 0.1.47) + local commits + conversation-disk fixes ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-022, built from shenmintao/Strata nas/gfx1200-022 @ 814e8d7d: upstream
+v0.2.2 (011c9e60) + the 10 commits of nas/gfx1200-021 + three conversation-disk commits: a disk-only park and a disk read
+keep half the --conversation-cache-min-free-mib floor (the image lives in RAM only while written / until restored);
+a disk-only park is skipped when the next request keeps the prefix live and drops a tail under
+--conversation-disk-min-tokens.  Config unchanged (STRATA_HIP_QUEUE_PRIME=0 kept; 0.2.2 skips the priming by itself at
+GPU_MAX_HW_QUEUES=2, verified in v58).  Evidence: state/perf-v58 (0.2.2 vs 0.2.1: equal), perf-v59..v61 (disk tier:
+doc after unrelated turns 0.6-1.9 s, after a restart 1.1-2.1 s; long-document follow-ups 633-643 tok/s).
+Rollback: docker tag strata-nas:gfx1200-before-022 strata-nas:gfx1200; cp state/env-before-022-20261021c .env;
+          cp config/strata-before-022-20261021c.json config/strata.json; docker compose up -d --no-build --force-recreate strata
+2026-10-21: #3480 comment with the 0.2.2 priming-rule measurement on gfx1200; #3482 rebased on v0.2.2 (838af128), parity re-run
+(FAILURES: 0, same checksums), PR text updated.
+
+
+== 2026-10-23: upstream 0.2.3 (engine 0.1.48), measured on this NAS ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-023; source nas/gfx1200-023 @ 5c3e4cff1b675ec4031c93ed4db3549641fd9101.
+Upstream v0.2.3 (5c8dd322) + all 13 local commits from nas/gfx1200-022 (clean rebase).
+The image inherits the tested ROCm 7.2.3 userspace and CPU vision reader from gfx1200-022;
+the engine/server were rebuilt and Python runtime requirements updated. Models and serving parameters retained.
+Compose's build context now points at builds/sync023, Dockerfile.upgrade023; SOURCE_REVISION updated in .env (0600).
+
+Measured old/new, same IQ2_XS and 52 GiB cgroup limit (state/upgrade023):
+  warmed 4K prompt: 1219.2 -> 1222.8 tok/s;
+  100K document: 1385.7 -> 1383.5 tok/s, 6/6 both;
+  long-answer medians: old 46.1, new 47.15 / 45.75 tok/s;
+  two-user totals: old [53.4, 52.4], new [54.4, 53.7] tok/s.
+STRATA_SPEC_COST=1: 45.45 tok/s, no stable gain vs the off controls: left off.
+DFlash2: not used; this release refuses it in --serve / --batch (strata_control/drafting.py: ENGINE_SERVES_DFLASH2=False).
+
+CPU vision now uses the release default max_tokens=300: 4/4 cases pass. Screenshot first token
+12.58 -> 4.09 s; receipt 7.23 -> 4.36 s; chart 5.40 -> 4.04 s; scene unchanged. Dense small-print images
+were not measured; set vision.max_tokens higher if that work needs more detail.
+Disk tier: 60K-token document resumed after other turns in 1.0 s and after restart in 1.2 s (60122 tokens reused).
+Chat, Responses, tool format, API key, model context metadata, max_tokens -1 and 0: passed on the selected server.
+Combined Python suite: 452 tests, 9 skipped, one cross-suite sampler-count assertion; isolated Responses module
+(41 tests, 1 skipped) and isolated sampler class pass. Initial cold prompt transient and one real concurrent
+request during a final benchmark are recorded in report.json; the request set was repeated.
+Other existing containers remain running; no new kernel GPU/OOM messages. LAN /health checked directly (bypass local HTTP proxy).
+
+Rollback: bash /vol1/1000/docker/Strata/state/upgrade023/rollback.sh
+Evidence: state/upgrade023/report.json, status.json, deployment.json, final-api.json, final-bench4k-repeat.json.
+
+
+== 2026-10-24: upstream 0.2.3.1 Control hotfix ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-0231 (sha256:882b9e525f7050ec720e9e172ac3d2614f7ff3159661b1b5961b649c1455e65a).
+Source nas/gfx1200-0231 @ 750910c7326812f95343d418666824ac608197b4:
+upstream v0.2.3.1 (7ddc17a3) plus all 13 NAS commits, unchanged by rebase (patch-preservation.txt).
+Terminal 0.2.3.1 / Control 0.1.48.1; engine remains 0.1.48, as in the official Control-only release.
+The engine, CPU vision reader and 89 server Python files have identical SHA-256 hashes to the old image.
+Engine source revision is 5c3e4cff1b675ec4031c93ed4db3549641fd9101 (ENGINE_SOURCE_REVISION in the image).
+No inference source, Python dependencies, model files or serving parameters changed.
+Compose build context: builds/sync0231, Dockerfile.upgrade0231. SOURCE_REVISION updated; .env remains 0600.
+Validated: 124 existing tests; 8 API checks (health, authentication, context/capabilities,
+chat budgets 64/-1/0, Responses and tool calls); LAN health HTTP 200; container healthy, zero restarts.
+Other previously running containers retain their IDs. No new speed or vision-quality benchmark was run for this Control-only change.
+Two promotions rolled back because the checker compared environment and bind-mount list order; values were unchanged.
+That checker now compares semantic settings and checks them before stopping the service as well.
+The records remain in state/upgrade0231/first-deployment.json and second-deployment.json.
+Rollback: bash /vol1/1000/docker/Strata/state/upgrade0231/rollback.sh
+Evidence: state/upgrade0231/report.json, deployment.json, tests.log, final-api.json; backups in state/upgrade0231/backup.
+
+
+== 2026-10-26: upstream 0.2.6 (engine 0.1.51) ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-026; source nas/gfx1200-026 @ fdc0753322101dd28b8e8082deb2950d1cc3ce85 (local branch in Strata-amd-lab, not pushed):
+upstream v0.2.6 (4b9e05a2) + all 13 NAS commits, unchanged by rebase (state/upgrade026/patch-preservation.txt).
+Engine strata/strata-device rebuilt on the gfx1200-0231 image; ROCm userspace, Python venv (requirements unchanged) and CPU vision reader kept.
+Config, models and serving parameters unchanged. Compose build context: builds/sync026, Dockerfile.upgrade026; SOURCE_REVISION updated, .env 0600.
+Speed changes in 0.2.4-0.2.6 do not apply here: DeepSeek-only (src/dsv41, not built), CUDA-only adapt-async auto choice, AVX-512 rows.
+No HIP kernel changes. Measured old/new, alternating arms (old_a,new_a,old_b,new_b):
+  4K prompt: 1211.6/1224.7 vs 1212.3/1195.0 tok/s; diverse 4K: 1157.1 vs 1156.1;
+  long-answer decode medians: 45.8/47.75 vs 47.25/45.6 tok/s; 100K doc: 1343 vs 1313 tok/s, 6/6 both;
+  two-user totals: [51.5,53.5] vs [52.3,53.7]; vision 4/4 both, first token unchanged; disk tier pass (resume 0.8-1.6 s).
+  Verdict: equal within noise, no speed gain.
+Tests: combined 76 with the known flaky NoLeakedSampler thread count (fails the same on 0231); isolated runs pass (tests-note.txt).
+Deployed: 8 API checks pass, LAN /health 200, healthy, other containers unchanged.
+Rollback: bash /vol1/1000/docker/Strata/state/upgrade026/rollback.sh
+Evidence: state/upgrade026/status.json, deployment.json, final-api.json, tests*.log, backups in state/upgrade026/backup.
+
+
+== 2026-10-28: upstream 0.2.7 (engine 0.1.52) + slot-park fix ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-027b (sha256:36fb7b192fed92ee51e29397a739994ab315942d2c21c1578684c7ebd4b77195);
+source nas/gfx1200-027 @ b91a5c8a7ee62605a0582df660793354170b905a (local branch in Strata-amd-lab, not pushed):
+upstream v0.2.7 (3f6d9c28) + the 13 NAS commits, rebased; two conflicts resolved by hand: c18ca388 (CPU image encoder: its
+stop line now rides on #2435's), da31ded5 + 6cbe4747 (disk tier inside #2526's park_source; the tail-skip rule applies to the
+main session's park only) + one new commit b91a5c8a (below).  Range-diff: state/upgrade027b/patch-preservation.txt.
+Engine strata/strata-device rebuilt on the gfx1200-026 image; ROCm userspace, Python venv (requirements unchanged) and CPU
+vision reader kept.  Config, models and serving parameters unchanged (--pcie-frac 0.38 kept).  Compose build context
+builds/sync027b, Dockerfile.upgrade027b; SOURCE_REVISION updated, .env 0600.
+What 0.2.7 changes on this box: the gfx12 table adds ATTN_MERGE_V2 TSUM EXPDEC (LANECELL was set already).  The PLE
+residency policy does not admit the table (52 GiB cgroup < table 26.8 GiB + expert arena + 8 GiB): direct reads stay.  The
+gfx12 decode-split default (0.15, scaled by the x8 link probe 13.8 GB/s to 0.10) is masked by our --pcie-frac 0.38.
+The NVIDIA, DeepSeek and multi-GPU items do not apply.
+Measured (round 1 state/upgrade027: old_a,new_a,new_pf015,old_b,new_b; round 2 state/upgrade027b: fix_a,old_c,fix_b):
+  4K prompt medians: 0.2.6 1207.2/1190.0/1192.0, 0.2.7 1205.3/1211.4, 0.2.7b 1211.7/1223.6 tok/s;
+  4K decode (256 tokens), per run: median 48.9 (0.2.6, 9 runs) vs 48.65 (0.2.7/0.2.7b, 10 runs);
+  long answers per question, runs without outside traffic: 47.9/43.2/48.0/45.3 vs 49.1/43.4/48.4/45.6 tok/s;
+  100K document 1296.5 vs 1327.7/1330.0 tok/s, 6/6; two users [51.9,52.3] vs [53.3,53.7]/[54.0,53.9];
+  diverse 4K 1160.7 vs 1152.6/1151.3; vision 4/4 everywhere, first token unchanged; disk tier pass (resume 1.1-1.2 s).
+  Verdict: equal within noise (about +1%); no speed gain from 0.2.7 on this box.
+  new_pf015 (no --pcie-frac: the 0.2.7 default, 0.10 here): 4K decode 47.5 vs 48.8, long answers equal: keep 0.38.
+  A client outside the test sends a 7051-token request about once per arm: it explains the single low decode values.
+Regression in 0.2.7, fixed by b91a5c8a: #2526 parks an idle batch slot before it is overwritten; the slot's chain holds one
+checkpoint, so its put dropped (#342 superseded) the main copy of the Xiaoai conversation, and with it the root checkpoint
+of the 5156-token system+tools prefix that the next Xiaoai requests borrow.  Third Xiaoai request while another user's long
+answer decodes: 0.2.6 2.4-3.1 s (5156 reused), 0.2.7 6.1-6.5 s (0 reused, 3 of 3 arms), 0.2.7b 2.5-2.95 s (5156 reused,
+6 of 6).  Such a slot is now left as 0.2.6 did ("slot N not parked before its overwrite (a parked copy ... it stays)").
+Fixes in 0.2.7 that matter here: #1503 (--batch + parking could park one conversation with another's K/V), #2526 (slot
+replies parked), #3602 (PLE direct reader waited for ever after a failed read), #3350/#3470 (a checkpoint OOM no longer
+ends the engine; copy-stream leak), #2409 (restore on a nearly full card), /v1/responses max_output_tokens -1/0 and
+timings (#4036/#3291), tool-call fixes (#3796/#3972/#3395), the larger web chat page.
+Tests on 027b: 8 Python modules (101 tests) and 7 standalone C++ suites pass (state/upgrade027b/tests.log, cpp-tests.log).
+Deployed: 8 API checks pass (/v1/responses -1 and 0 now answer "323" with timings), LAN /health 200, healthy,
+other containers unchanged.  The 5 disk-tier session files written by 0.1.51 (3.38 GiB in state/conversation-disk) carry
+the old engine version in their config fingerprint: 0.1.52 refuses them at the header ("another engine configuration")
+and falls back to RAM / the prompt; no wrong restore.  They can be deleted.
+Images kept: strata-nas:gfx1200-before-027 (= gfx1200-026), strata-nas:gfx1200-027 (0.2.7 without b91a5c8a, round 1 only).
+Rollback: bash /vol1/1000/docker/Strata/state/upgrade027b/rollback.sh
+Evidence: state/upgrade027/status.json (round 1), state/upgrade027b/status.json, deployment.json, final-api.json,
+tests.log, cpp-tests.log; backups in state/upgrade027b/backup.
+2026-10-28 12:11: deleted the 5 stale disk-tier session files (written 10-18/10-20 by older engines, 3.4 GiB; state/conversation-disk is empty now)
+  and the image strata-nas:gfx1200-027 (0.2.7 without b91a5c8a). The running engine drops its stale index entries on the first failed read.
+2026-10-28: the slot-park regression (fixed locally by b91a5c8a) reported upstream: https://github.com/Niko1221/Strata/issues/4420 (logs and the patch against v0.2.7 attached).
+
+
+== 2026-10-31: upstream 0.2.9 (engine 0.1.55) + 13 NAS commits ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-029 (sha256:6e7d6f03671c9f6028675d5203cd30e2ed4ce57be55cda7db16a00cb599e443c); source nas/gfx1200-029 @ 54adcbb7b8202d0727ac486118763f2b39f68370.
+The 13 NAS commits were rebased on upstream v0.2.9. The slot-park fix b91a5c8a is now upstream (#4420), so the duplicate
+commit was skipped; its implementation and test stay. Range-diff: state/upgrade029/patch-preservation.txt.
+Runtime Python requirements unchanged; ROCm userspace, venv and CPU vision reader kept from gfx1200-027b; strata and
+strata-device rebuilt. Compose context builds/sync029, Dockerfile.upgrade029; SOURCE_REVISION updated; .env stays 0600.
+Model, serving parameters, API key, context, memory, devices, mounts and tuning config unchanged. Other containers unchanged.
+Same-day old/new arm, median: 4K prompt 1212.0 -> 1239.4 tok/s (+2.3%); 4K generation 46.6 -> 45.5 (-2.4%);
+four long answers 43.65 -> 46.25 (+6.0%). Normal LAN traffic remained possible: these are indicative, not a statistical gain.
+Xiaoai contended latency median 2.93 -> 2.69 s; all three new requests reused the 5156-token prefix.
+100K document 1355.4 tok/s and 6/6 answers correct; vision 4/4; two users combined 50.1 / 54.8 tok/s.
+Disk restore after restart: 60143 tokens reused, 1.6 s, answer correct. Validation used an isolated scratch disk directory.
+Python: 181 tests, 1 skipped, all others passed; C++: 7 suites passed. Final API: 8 checks passed, plus both Responses
+unlimited-budget checks; LAN health 200, container healthy with no restarts. See state/upgrade029/summary.json,
+deployment.json, status.json, final-api.json, tests.log and cpp-tests.log. Backup: state/upgrade029/backup.
+Old image retained: strata-nas:gfx1200-027b. Rollback: bash /vol1/1000/docker/Strata/state/upgrade029/rollback.sh
+
+
+== 2026-11-03: upstream 0.2.10 (engine 0.1.56) + 13 NAS commits ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-0210 (sha256:fbfb92d89388b95d2fc7666a41a6fca50f3a0613832a26ff03f58c844c8b88e0).
+Source nas/gfx1200-0210 @ fb4d28c291a83acf8762363d95af59c593014a11; rebased on official v0.2.10 (ffa80d73133e).
+All 13 NAS commits retained. The CPU elastic image-reader conflict was combined with upstream's on-demand
+reader changes; two other range-diff entries change only patch context. See patch-preservation.txt.
+Built strata/strata-device with gfx1200 on the preceding NAS image. ROCm runtime, Python requirements,
+CPU vision reader, model files, serving configuration and API key preserved. Context remains 524288, two slots.
+Same-day single pair: 4K prompt 1220.2 -> 1207.8 tok/s; 4K decode 46.7 -> 50.3;
+four long answers' median 43.15 -> 46.3 tok/s. Normal LAN traffic was possible; these are indicative.
+100K document 6/6 correct (1370.6 prompt tok/s); vision 4/4; Xiaoai reused all 5156 prefix tokens on each
+of the three contended requests. Disk restore after restart reused 60125 tokens in 1.3 s, answer correct.
+Validation: 212 Python tests (211 passed, 1 skipped) and 7 C++ suites passed; eight final API checks
+plus Responses unlimited-budget cases passed; LAN health 200; container healthy, zero restarts.
+Other containers unchanged. Compose build context builds/sync0210, Dockerfile.upgrade0210; .env remains private.
+Rollback: bash /vol1/1000/docker/Strata/state/upgrade0210/rollback.sh
+Evidence: state/upgrade0210/summary.json, deployment.json, status.json, final-api.json, tests.log, cpp-tests.log.
+User requested a separate single-slot MTP/DFlash2 comparison; its records are in state/dflash2-20261103.
+
+
+== 2026-11-03: single-slot MTP / DFlash2 comparison ==
+User requested a direct comparison. Both modes used the 0.2.10 NAS image, IQ2_XS, Q4 KV, 512K context,
+one request slot, same resident expert policy, memory limit, tuning, fixed prompts and initial expert profile.
+Order: MTP, DFlash2, DFlash2, MTP. Each arm restarted the engine, checked API authentication, arithmetic and
+tool-call format, then ran three exact 4K/256 requests, four long answers, and three streamed latency requests.
+DFlash2 was confirmed active in both starts (no MTP fallback), using the hash-verified Q4-selector pack and
+the server's selected --spec 6 --draft-conf 0.8. MTP kept --spec 4 --spec-min-p 0.5.
+Medians across the two starts (MTP -> DFlash2): 4K prompt 1322.95 -> 810.4 tok/s (-38.74%);
+4K decode 52.4 -> 47.95 (-8.49%); long answers 50.325 -> 47.5 (-5.61%).
+Short-request first visible token: 0.284 -> 0.261 s (23 ms; too small a sample to claim a latency benefit).
+All four arms passed arithmetic and tool-format checks. These are measurements of the default choice on
+this machine, not a claim about every DFlash2 tuning. Normal LAN requests remained possible.
+Kept production on two-slot MTP: original config/compose/env hashes and runtime settings preserved,
+same 0.2.10 image, healthy, zero restarts; eight final API checks plus Responses budget checks passed.
+Other containers unchanged. DFlash2 files are retained under data/dflash2; no helper container remains.
+Evidence: state/dflash2-20261103/comparison.json, summary.json, restored-api.json, arm folders and logs.
+
+
+== Strata 0.2.15 NAS deployment ==
+Image strata-nas:gfx1200 = strata-nas:gfx1200-0215 (sha256:5e00ccd9991f657b62b21744229aa22c5f6c9ee081a2cf35b348408844782042).
+Source 55d84865f979a2bcb1b49d83f4c78abd694f149a, upstream v0.2.15 with 13 NAS commits. The local engine from the source tag reports 0.1.61.
+Built the gfx1200 engine against the previous ROCm environment with the native prefill path (MMQ disabled), and updated Pillow to 13.0.0.
+4K prefill [1269.8, 1282.7] tok/s and long decode [48.8, 48.65] tok/s (old, candidate).
+Long document and vision passed. Restarted disk cache restored 60125 tokens in 1.2 s.
+Evidence: /vol1/1000/docker/Strata/state/upgrade0215/summary.json. Rollback: sudo -n bash /vol1/1000/docker/Strata/state/upgrade0215/rollback.sh.
+
+
+== 2026-12-09: Strata v0.2.29 NAS SSD cache update ==
+Source fa7abeff71c40f65b9684d4c24b8c13fdc690072. Image strata-nas:gfx1200-0229-ssd with engine 0.1.77.
+The SSD tier accepts eligible conversation snapshots above the RAM cache budget. The production profile enables the extended hipBLASLt tuning table and Q4_0 WMMA.
+Matched benchmarks reached 1273.2 prefill and 53.3 decode tok/s at 4K. A 60K document took 44.9 s to read and 1.2 s to resume with 60136 reused tokens.
+Four cache suites, GPU attention parity, eight API checks and four image cases passed.
+Details in /vol1/1000/docker/Strata/state/upgrade0229-ssd/summary.json. To roll back, run sudo -n bash /vol1/1000/docker/Strata/state/upgrade0229-ssd/rollout-ssd.sh rollback.
+
+
+== 2026-12-31 Strata single-GPU latency tuning ==
+Keep v0.2.29, engine 0.1.77, image strata-nas:gfx1200-0229-ssd and the original SSD tier. Only config/strata.json changed for inference.
+Set STRATA_PREFILL_CPU_SHARE_BATCH=1 for reads when no slot is decoding. Use automatic CPU share, --adapt-every 1 --adapt-swaps 32 --short-read 40.
+On 20 matched synthetic warm-prefix requests in the production container, mean first text fell from 948 to 731 ms and mean completion time from 1678 to 1462 ms. Output totaled 744 tokens per run.
+On separate candidate tests, v0.2.47 read a 60K document faster but generated long replies about 5% slower and did not improve the total time of that 20-request mix. The image strata-nas:gfx1200-0247-opt is for evaluation only.
+Final checks passed for authentication, Chat, Responses, tools, both concurrent calculations, four vision cases and 12 cached retrievals. The selected profile also passed a 60K SSD recovery test after an isolated restart.
+Report and measurements are in state/opt-20261231/RESULTS.md and results.json. The original config is in state/opt-20261231/backup/strata.json.
+Verify the release with python3 -B /vol1/1000/docker/Strata/state/opt-20261231/verify_release.py
+To undo only this tuning change, run python3 -B /vol1/1000/docker/Strata/state/opt-20261231/publish.py rollback

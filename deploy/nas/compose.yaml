@@ -4,15 +4,15 @@ services:
     image: strata-nas:gfx1200
     container_name: strata
     build:
-      context: ./source
-      dockerfile: Dockerfile.hip
+      context: ./builds/sync0229-ssd
+      dockerfile: Dockerfile.ssd0229
       args:
         HIP_ARCH: gfx1200
-        BUILD_JOBS: "4"
+        BUILD_JOBS: "2"
         SOURCE_REVISION: ${SOURCE_REVISION:?Set SOURCE_REVISION in .env}
     restart: unless-stopped
     ports:
-      - "${STRATA_LAN_ADDRESS:?Set the LAN address to publish on in .env}:8081:8080"
+      - "192.168.10.50:8081:8080"
     environment:
       STRATA_API_KEY: ${STRATA_API_KEY:?Set a private API key in .env}
       PYTHONUNBUFFERED: "1"
@@ -22,12 +22,16 @@ services:
     ulimits:
       memlock: {soft: -1, hard: -1}
     shm_size: 1gb
-    mem_limit: 46g
-    memswap_limit: 46g
+    mem_limit: 52g
+    memswap_limit: 52g
     pids_limit: 512
     volumes:
       - ./data:/data:ro
+      - ./ple16k/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf:/data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf:ro   # PLE table on the 16K-record ZFS dataset (strata-ple16k)
+      - ./ple16k/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf:/data/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf:ro   # same PLE table for IQ2_XS (identical file, sha256 316b46f3)
       - ./config:/config:ro
+      # Host ROCm 10.2.0 at the existing image library mountpoint.
+      - /opt/rocm-10.2.0:/opt/rocm-7.2.3:ro
       - ./logs:/logs
       - ./state:/state
     logging:
